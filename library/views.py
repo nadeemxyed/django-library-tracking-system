@@ -1,17 +1,22 @@
 from rest_framework import viewsets, status
 from rest_framework.response import Response
 from .models import Author, Book, Member, Loan
-from .serializers import AuthorSerializer, BookSerializer, MemberSerializer, LoanSerializer
+from .serializers import AuthorSerializer, BookSerializer, MemberSerializer, LoanSerializer, ExtendLoanSerializer, \
+    ToActiveMemberSerializer
 from rest_framework.decorators import action
 from django.utils import timezone
 from .tasks import send_loan_notification
+from datetime import timedelta
+from django.db.models import Q, Count
+
 
 class AuthorViewSet(viewsets.ModelViewSet):
     queryset = Author.objects.all()
     serializer_class = AuthorSerializer
 
+
 class BookViewSet(viewsets.ModelViewSet):
-    queryset = Book.objects.all()
+    queryset = Book.objects.select_related('author').all()
     serializer_class = BookSerializer
 
     @action(detail=True, methods=['post'])
@@ -45,10 +50,53 @@ class BookViewSet(viewsets.ModelViewSet):
         book.save()
         return Response({'status': 'Book returned successfully.'}, status=status.HTTP_200_OK)
 
+
 class MemberViewSet(viewsets.ModelViewSet):
     queryset = Member.objects.all()
     serializer_class = MemberSerializer
 
+    @action(detail=False, methods=['get'], url_path='top-active')
+    def top_active(self, request):
+        top_members = Member.objects.annotate(
+            active_loans=Count('loans', filter=Q(loans__is_returned=True))
+        ).filter(
+            active_loans__gt=0
+        ).order_by('-active_loans')
+        serializer = ToActiveMemberSerializer(top_members, many=True)
+        return Response(serializer.data)
+
+
 class LoanViewSet(viewsets.ModelViewSet):
     queryset = Loan.objects.all()
     serializer_class = LoanSerializer
+
+    @action(detail=True, methods=['post'])
+    def extend_due_date(self, request):
+        loan = self.get_object()
+
+        if loan.is_returned:
+            return Response(
+                {"error": "Loan already returned"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if loan.due_date > timezone.now().date():
+            if loan.is_returned:
+                return Response(
+                    {"error": "Loan date already due"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+        serializer = ExtendLoanSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        additional_days = serializer.validated_data.get('additional_days')
+        loan.due_date += timedelta(days=additional_days)
+        loan.save()
+        serializer = self.get_serializer(loan)
+        return Response(
+            {
+                "new_due_date": loan.due_date,
+                "message": "Date extended",
+                "load": serializer.data
+            },
+            status=status.HTTP_200_OK
+        )
